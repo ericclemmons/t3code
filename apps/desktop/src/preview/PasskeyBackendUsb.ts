@@ -32,15 +32,22 @@ export const LIBFIDO2_CANDIDATE_PATHS = [
 ];
 
 export interface PinPromptRequest {
-  readonly rpId: string;
   readonly retries: number | undefined;
   readonly previousAttemptInvalid: boolean;
 }
 
+/** The user-facing side of one sign-in: PIN entry, then a "touch your key" state. */
+export interface SecurityKeyPrompt {
+  /** Resolves undefined when the user cancels. */
+  readonly requestPin: (request: PinPromptRequest) => Promise<string | undefined>;
+  /** Shown while the key waits for a touch; `cancel` stops the pending request. */
+  readonly waitForTouch: (cancel: () => void) => void;
+  readonly close: () => void;
+}
+
 export interface UsbPasskeyBackendOptions {
   readonly libraryPath: string;
-  /** Resolves undefined when the user cancels. */
-  readonly promptPin: (request: PinPromptRequest) => Promise<string | undefined>;
+  readonly openPrompt: (context: PasskeyCeremonyContext, rpId: string) => SecurityKeyPrompt;
   /** Resolves the chosen index, or undefined when the user cancels. */
   readonly chooseAccount: (rpId: string, labels: readonly string[]) => Promise<number | undefined>;
 }
@@ -55,6 +62,7 @@ interface Fido {
   readonly hasPin: (device: Pointer) => boolean;
   readonly pinRetries: (device: Pointer) => number | undefined;
   readonly setTimeout: (device: Pointer, milliseconds: number) => void;
+  readonly cancel: (device: Pointer) => void;
   readonly getAssertion: (
     device: Pointer,
     request: {
@@ -190,6 +198,10 @@ const loadFido = async (libraryPath: string): Promise<Fido> => {
     },
     setTimeout: (device, milliseconds) => {
       call("fido_dev_set_timeout", I32, [External, I32], [device, milliseconds]);
+    },
+    // Sends CTAPHID_CANCEL; a pending fido_dev_get_assert then fails with KEEPALIVE_CANCEL.
+    cancel: (device) => {
+      call("fido_dev_cancel", I32, [External], [device]);
     },
     getAssertion: async (device, request) => {
       const assert = call<Pointer>("fido_assert_new", External);
@@ -398,60 +410,67 @@ export const makeUsbPasskeyBackend = (options: UsbPasskeyBackendOptions): Passke
         const usePin = wantsVerification && api.isFido2(device) && api.hasPin(device);
         if (publicKey.userVerification === "required" && !usePin) return notAllowed;
 
-        let previousAttemptInvalid = false;
-        for (let attempt = 0; attempt < MAX_PIN_ATTEMPTS; attempt++) {
-          let pin: string | undefined;
-          if (usePin) {
-            pin = await options.promptPin({
+        const prompt = options.openPrompt(context, rpId);
+        try {
+          let previousAttemptInvalid = false;
+          for (let attempt = 0; attempt < MAX_PIN_ATTEMPTS; attempt++) {
+            let pin: string | undefined;
+            if (usePin) {
+              pin = await prompt.requestPin({
+                retries: api.pinRetries(device),
+                previousAttemptInvalid,
+              });
+              if (pin === undefined) return notAllowed;
+            }
+            prompt.waitForTouch(() => api.cancel(device));
+            const result = await api.getAssertion(device, {
               rpId,
-              retries: api.pinRetries(device),
-              previousAttemptInvalid,
+              clientDataHash,
+              allowCredentials,
+              userPresence: true,
+              pin,
             });
-            if (pin === undefined) return notAllowed;
+            if (result.code === FIDO_ERR_PIN_INVALID) {
+              previousAttemptInvalid = true;
+              continue;
+            }
+            if (result.code !== FIDO_OK)
+              return { success: false, error: errorForCode(result.code) };
+            const assertions = result.assertions;
+            let index = 0;
+            if (assertions.length > 1) {
+              prompt.close();
+              const chosen = await options.chooseAccount(rpId, assertions.map(accountLabel));
+              if (chosen === undefined) return notAllowed;
+              index = chosen;
+            }
+            const assertion = assertions[index];
+            if (!assertion || assertion.authenticatorData.length === 0) return notAllowed;
+            // CTAP2 may omit the credential ID when the allow list has exactly one entry.
+            const credentialId =
+              assertion.credentialId.length > 0 ? assertion.credentialId : allowCredentials[0];
+            if (!credentialId) return notAllowed;
+            if (
+              allowCredentials.length > 0 &&
+              !allowCredentials.some((allowed) => allowed.equals(credentialId))
+            ) {
+              return notAllowed;
+            }
+            return {
+              success: true,
+              data: {
+                credentialId: credentialId.toString("base64url"),
+                clientDataJSON: clientDataJSON.toString("base64url"),
+                authenticatorData: assertion.authenticatorData.toString("base64url"),
+                signature: assertion.signature.toString("base64url"),
+                userHandle: assertion.userHandle.toString("base64url"),
+              },
+            } satisfies PasskeyCeremonyResult;
           }
-          const result = await api.getAssertion(device, {
-            rpId,
-            clientDataHash,
-            allowCredentials,
-            userPresence: true,
-            pin,
-          });
-          if (result.code === FIDO_ERR_PIN_INVALID) {
-            previousAttemptInvalid = true;
-            continue;
-          }
-          if (result.code !== FIDO_OK) return { success: false, error: errorForCode(result.code) };
-          const assertions = result.assertions;
-          let index = 0;
-          if (assertions.length > 1) {
-            const chosen = await options.chooseAccount(rpId, assertions.map(accountLabel));
-            if (chosen === undefined) return notAllowed;
-            index = chosen;
-          }
-          const assertion = assertions[index];
-          if (!assertion || assertion.authenticatorData.length === 0) return notAllowed;
-          // CTAP2 may omit the credential ID when the allow list has exactly one entry.
-          const credentialId =
-            assertion.credentialId.length > 0 ? assertion.credentialId : allowCredentials[0];
-          if (!credentialId) return notAllowed;
-          if (
-            allowCredentials.length > 0 &&
-            !allowCredentials.some((allowed) => allowed.equals(credentialId))
-          ) {
-            return notAllowed;
-          }
-          return {
-            success: true,
-            data: {
-              credentialId: credentialId.toString("base64url"),
-              clientDataJSON: clientDataJSON.toString("base64url"),
-              authenticatorData: assertion.authenticatorData.toString("base64url"),
-              signature: assertion.signature.toString("base64url"),
-              userHandle: assertion.userHandle.toString("base64url"),
-            },
-          } satisfies PasskeyCeremonyResult;
+          return notAllowed;
+        } finally {
+          prompt.close();
         }
-        return notAllowed;
       });
       // No security key attached: Touch ID and phone passkeys still work natively.
       return outcome ?? nativeFallback;

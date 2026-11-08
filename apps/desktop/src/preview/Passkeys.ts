@@ -1,7 +1,4 @@
 // oxlint-disable effecttsgo/global-timers -- Ceremonies settle inside IPC handlers, outside an Effect runtime.
-// @effect-diagnostics nodeBuiltinImport:off -- The security key PIN prompt runs the native macOS dialog through osascript.
-import * as NodeChildProcess from "node:child_process";
-
 import type { IpcMainInvokeEvent, Session, WebContents, WebFrameMain } from "electron";
 import { app, BrowserWindow, dialog, webContents as electronWebContents } from "electron";
 import { msg } from "gt-i18n";
@@ -17,12 +14,9 @@ import { m } from "../i18n/messages.ts";
 import { PASSKEY_CREATE_CHANNEL, PASSKEY_GET_CHANNEL } from "./GuestProtocol.ts";
 import type { PasskeyBackend, PasskeyCeremonyContext } from "./PasskeyBackend.ts";
 import { macPasskeyBackend } from "./PasskeyBackendMac.ts";
-import {
-  LIBFIDO2_CANDIDATE_PATHS,
-  makeUsbPasskeyBackend,
-  type PinPromptRequest,
-} from "./PasskeyBackendUsb.ts";
+import { LIBFIDO2_CANDIDATE_PATHS, makeUsbPasskeyBackend } from "./PasskeyBackendUsb.ts";
 import { PASSKEY_NATIVE_FALLBACK, type PasskeyCeremonyResult } from "./PasskeyBridge.ts";
+import { openSecurityKeyPromptSheet } from "./SecurityKeyPromptSheet.ts";
 
 const PasskeyPackageMetadata = Schema.Struct({
   t3codeWebAuthn: Schema.optional(
@@ -122,34 +116,6 @@ const isTrustworthyOrigin = (origin: string) => {
   );
 };
 
-const PIN_PROMPT_SCRIPT = `on run argv
-  activate
-  set reply to display dialog (item 1 of argv) default answer "" with hidden answer with title "Security key PIN" buttons {"Cancel", "Continue"} default button "Continue" cancel button "Cancel" with icon caution
-  return text returned of reply
-end run`;
-
-// Electron has no text-input dialog; AppleScript's hidden-answer dialog is the native one.
-const promptSecurityKeyPin = (request: PinPromptRequest) =>
-  new Promise<string | undefined>((resolve) => {
-    const lines = [
-      request.previousAttemptInvalid
-        ? "Incorrect PIN. Enter your security key PIN again."
-        : "Enter your security key PIN.",
-      `Signing in to ${request.rpId}.`,
-      ...(request.retries === undefined ? [] : [`${request.retries} attempts remaining.`]),
-      "After you continue, touch your security key.",
-    ];
-    NodeChildProcess.execFile(
-      "/usr/bin/osascript",
-      ["-e", PIN_PROMPT_SCRIPT, lines.join("\n")],
-      { timeout: 5 * 60 * 1000 },
-      (error, stdout) => {
-        const pin = stdout.replace(/\r?\n$/u, "");
-        resolve(error || pin.length === 0 ? undefined : pin);
-      },
-    );
-  });
-
 const chooseSecurityKeyAccount = async (rpId: string, labels: readonly string[]) => {
   const options: Electron.MessageBoxOptions = {
     type: "none",
@@ -225,7 +191,13 @@ const make = Effect.gen(function* () {
       ? undefined
       : makeUsbPasskeyBackend({
           libraryPath: libfido2Path,
-          promptPin: promptSecurityKeyPin,
+          openPrompt: (context, rpId) =>
+            openSecurityKeyPromptSheet(
+              context.hostWindowId === undefined
+                ? null
+                : BrowserWindow.fromId(context.hostWindowId),
+              rpId,
+            ),
           chooseAccount: chooseSecurityKeyAccount,
         });
   const backends = [usbBackend, platformBackend].filter(
@@ -284,7 +256,11 @@ const make = Effect.gen(function* () {
         ceremonyPending = true;
         try {
           const result = await withDeadline(
-            ceremony({ origin, nativeWindowHandle: host.getNativeWindowHandle() }),
+            ceremony({
+              origin,
+              nativeWindowHandle: host.getNativeWindowHandle(),
+              hostWindowId: host.id,
+            }),
             ceremonyDeadline(publicKey.timeout),
           );
           // A credential minted for a document that navigated away belongs to nobody.
