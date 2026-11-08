@@ -1,0 +1,291 @@
+#!/bin/zsh
+# t3-patched: builds "T3 Code (Patched)" from the newest official T3 Code nightly plus this repo's
+# patch commits, re-signed with a local identity. The official Nightly app is never modified.
+#
+#   t3-patched update [--tag TAG] [--force]   build the newest nightly; install now, or stage if running
+#   t3-patched apply [--wait-pid PID] [--relaunch]   install a staged build
+#   t3-patched launch                          install a staged build if any, then open the app
+#   t3-patched status
+#
+# Exit codes: 0 done or up to date, 10 staged (restart the app to finish), 2 patch conflict, 1 error.
+set -euo pipefail
+
+SCRIPT_DIR=${0:A:h}
+REPO=${SCRIPT_DIR:h}
+BUILD_TREE="${REPO:h}/${REPO:t}-build"
+STATE_DIR="$HOME/Library/Application Support/t3code-patched"
+CACHE_DIR="$STATE_DIR/cache"
+STAGED_APP="$STATE_DIR/staged/T3 Code (Patched).app"
+LOG_FILE="$STATE_DIR/update.log"
+APP_NAME="T3 Code (Patched)"
+INSTALL_PATH="/Applications/$APP_NAME.app"
+PATCH_BRANCH=${T3_PATCHED_BRANCH:-eric/usb-security-key-pin}
+SIGN_ID=${T3_PATCHED_SIGN_ID:-"T3 Code Patched Local Signing"}
+OFFICIAL_TEAM=ARK85ZXQ4Z
+BUNDLE_ID=com.t3tools.t3code.patched
+# Launched from the app or launchd, PATH is minimal.
+export PATH="$HOME/.vite-plus/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+export NODE_PATH="$SCRIPT_DIR/node_modules"
+LSREGISTER=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
+
+mkdir -p "$STATE_DIR" "$CACHE_DIR" "${STAGED_APP:h}"
+
+log() { print -r -- "[$(date '+%F %T')] $*" | tee -a "$LOG_FILE" >&2; }
+die() { log "error: $*"; notify "Update failed: $*. Keeping your current build. Ask your agent to run patch-t3-sso."; exit 1; }
+notify() {
+  /usr/bin/osascript -e 'on run argv
+    display notification (item 1 of argv) with title "T3 Code (Patched)"
+  end run' "$1" >/dev/null 2>&1 || true
+}
+# Executable paths only (no arguments). No pipe: under pipefail, `grep -q` exiting early
+# makes ps fail with SIGPIPE, which read as "not running".
+app_running() {
+  local executables
+  executables=$(ps -axo comm=)
+  [[ $executables == *"$INSTALL_PATH/Contents/MacOS/"* ]]
+}
+read_state() { cat "$STATE_DIR/$1" 2>/dev/null || true; }
+
+ensure_npm_token() {
+  [[ -n ${NPM_TOKEN:-} ]] && return
+  # The repo's private-scope registry reads NPM_TOKEN from the user's shell profile.
+  set +eu
+  source "$HOME/.zshrc" >/dev/null 2>&1
+  set -eu
+}
+
+acquire_lock() {
+  local lock="$STATE_DIR/.lock"
+  if ! mkdir "$lock" 2>/dev/null; then
+    local holder=$(cat "$lock/pid" 2>/dev/null || true)
+    if [[ -n $holder ]] && kill -0 "$holder" 2>/dev/null; then
+      log "another update (pid $holder) is running"
+      exit 0
+    fi
+    rm -rf "$lock"
+    mkdir "$lock"
+  fi
+  print $$ >"$lock/pid"
+  trap 'rm -rf "$STATE_DIR/.lock"' EXIT
+}
+
+# Sign nested code deepest-first, keeping each item's entitlements; the main app gets the official
+# entitlements minus the ones Apple ties to T3's provisioning profile (AMFI kills those otherwise).
+sign_app() {
+  local app=$1 entitlements="$2"
+  local -a machos bundles
+  while IFS= read -r -d '' file; do
+    [[ $(file -b --mime-type "$file") == application/x-mach-binary ]] && machos+=("$file")
+  done < <(find "$app/Contents" -type f \( -perm -u+x -o -name '*.node' -o -name '*.dylib' -o -name '*.so' \) -print0)
+  for file in ${(O)machos}; do
+    codesign --force --sign "$SIGN_ID" --timestamp=none --options runtime \
+      --preserve-metadata=entitlements "$file" >/dev/null 2>&1 \
+      || codesign --force --sign "$SIGN_ID" --timestamp=none --options runtime "$file" >/dev/null
+  done
+  bundles=("$app/Contents/Frameworks/"*.framework(N) "$app/Contents/Frameworks/"*.app(N))
+  for bundle in $bundles; do
+    codesign --force --sign "$SIGN_ID" --timestamp=none --options runtime \
+      --preserve-metadata=entitlements "$bundle" >/dev/null
+  done
+  codesign --force --sign "$SIGN_ID" --timestamp=none --options runtime \
+    --entitlements "$entitlements" "$app" >/dev/null
+  codesign --verify --deep --strict "$app"
+}
+
+build() {
+  local tag_arg=$1 force=$2
+  local TAG VERSION ZIP_URL ZIP_SHA512 release_vars
+  release_vars=$(node "$SCRIPT_DIR/lib/release.mjs" ${tag_arg:+$tag_arg}) \
+    || die "could not read the newest nightly release"
+  eval "$release_vars"
+  local installed=$(read_state installed-version) staged=$(read_state staged-version)
+  if [[ $force != 1 ]] && { [[ $VERSION == "$staged" && -d $STAGED_APP ]] || [[ $VERSION == "$installed" && -d $INSTALL_PATH ]]; }; then
+    log "up to date ($VERSION)"
+    return 0
+  fi
+  local free_kb=$(df -k "$STATE_DIR" | awk 'NR==2 {print $4}')
+  (( free_kb > 3 * 1024 * 1024 )) || die "less than 3 GB free on disk; skipping the $VERSION build"
+  log "building $APP_NAME $VERSION"
+
+  local work="$CACHE_DIR/$VERSION"
+  rm -rf "$work"
+  mkdir -p "$work"
+  curl -fsSL --retry 5 --retry-all-errors --retry-delay 10 --connect-timeout 30 -o "$work/base.zip" "$ZIP_URL" || die "download failed for $VERSION"
+  local actual=$(shasum -a 512 -b "$work/base.zip" | cut -d' ' -f1 | xxd -r -p | base64)
+  [[ $actual == "$ZIP_SHA512" ]] || die "checksum mismatch for $VERSION"
+  ditto -x -k "$work/base.zip" "$work/base"
+  rm -f "$work/base.zip"
+  local base_app="$work/base/T3 Code (Nightly).app"
+  [[ -d $base_app ]] || die "unexpected archive layout"
+  codesign --verify --deep --strict "$base_app" || die "official build signature invalid"
+  [[ $(codesign -dv "$base_app" 2>&1 | sed -n 's/^TeamIdentifier=//p') == "$OFFICIAL_TEAM" ]] \
+    || die "official build is not signed by T3 Tools"
+
+  node -e 'require("@electron/asar").extractAll(process.argv[1], process.argv[2])' \
+    "$base_app/Contents/Resources/app.asar" "$work/asar"
+  local official_dist="$work/asar/apps/desktop/dist-electron"
+  local commit=$(node -p 'require(process.argv[1]).t3codeCommitHash' "$work/asar/package.json")
+  local clerk_key=$(grep -oE 'pk_live_[A-Za-z0-9]{8,}' "$official_dist/main.cjs" | sort -u | head -1)
+  local clerk_jwt_template=$(sed -nE 's/^[[:space:]]*"clerkJwtTemplate": "([^"]*)".*/\1/p' "$official_dist/preload.cjs" | head -1)
+  local relay_url=$(sed -nE 's/^[[:space:]]*"relayUrl": "([^"]*)".*/\1/p' "$official_dist/preload.cjs" | head -1)
+
+  git -C "$REPO" fetch --quiet origin "refs/tags/$TAG:refs/tags/$TAG" main
+  local tag_commit=$(git -C "$REPO" rev-parse "$TAG^{commit}")
+  [[ $tag_commit == $commit* ]] || die "$TAG is $tag_commit, but the app was built from $commit"
+  local -a patches
+  patches=(${(f)"$(git -C "$REPO" rev-list --reverse --no-merges "$PATCH_BRANCH" --not "$TAG" origin/main)"})
+  (( ${#patches} > 0 )) || die "no patch commits on $PATCH_BRANCH"
+
+  if [[ ! -d $BUILD_TREE ]]; then
+    git -C "$REPO" worktree add --quiet --detach "$BUILD_TREE" "$TAG"
+  fi
+  git -C "$BUILD_TREE" cherry-pick --abort >/dev/null 2>&1 || true
+  git -C "$BUILD_TREE" checkout --quiet --force --detach "$TAG"
+  git -C "$BUILD_TREE" clean -fdq -e node_modules
+  ensure_npm_token
+  (cd "$BUILD_TREE" && pnpm install --frozen-lockfile --prefer-offline >"$work/install.log" 2>&1) \
+    || die "pnpm install failed (see $work/install.log)"
+
+  pack() {
+    (
+      cd "$BUILD_TREE/apps/desktop"
+      node -e 'const fs=require("fs");const p=JSON.parse(fs.readFileSync("package.json"));p.version=process.argv[1];fs.writeFileSync("package.json",JSON.stringify(p,null,2)+"\n")' "$VERSION"
+      # The official build regenerates the annotation CSS; the committed copy can be stale.
+      local generated=src/preview/AnnotationStyles.generated.ts
+      { [[ ! -f scripts/build-preview-annotation-css.mjs ]] \
+        || node scripts/build-preview-annotation-css.mjs >>"$work/pack.log" 2>&1; } \
+        && T3CODE_CLERK_PUBLISHABLE_KEY="$clerk_key" T3CODE_CLERK_JWT_TEMPLATE="$clerk_jwt_template" \
+          T3CODE_RELAY_URL="$relay_url" npx vp pack >>"$work/pack.log" 2>&1
+      local result=$?
+      git checkout --quiet package.json
+      [[ ! -f $generated ]] || git checkout --quiet "$generated"
+      return $result
+    )
+  }
+  differing() {
+    local file
+    (cd "$official_dist" && find . -type f | sort) | while IFS= read -r file; do
+      cmp -s "$official_dist/$file" "$BUILD_TREE/apps/desktop/dist-electron/$file" || print -r -- "$file"
+    done
+  }
+
+  pack || die "unpatched desktop build failed (see $work/pack.log)"
+  local drift=$(differing)
+  [[ -z $drift ]] || die "local build does not reproduce $VERSION: ${drift//$'\n'/, }"
+
+  if ! git -C "$BUILD_TREE" -c user.name=t3-patched -c user.email=t3-patched@localhost \
+    cherry-pick --allow-empty "${patches[@]}" >"$work/cherry-pick.log" 2>&1; then
+    git -C "$BUILD_TREE" cherry-pick --abort >/dev/null 2>&1 || true
+    log "patch conflict on $VERSION (see $work/cherry-pick.log)"
+    notify "The patch no longer applies to $VERSION. Keeping your current build. Ask your agent to run patch-t3-sso."
+    exit 2
+  fi
+  pack || die "patched desktop build failed (see $work/pack.log)"
+  local changed=$(differing)
+  [[ -n $changed ]] || die "patched build is identical to the official one"
+  log "patched files: ${changed//$'\n'/, }"
+  print -r -- "$changed" | while IFS= read -r file; do
+    cp "$BUILD_TREE/apps/desktop/dist-electron/$file" "$official_dist/$file"
+  done
+
+  local out="$work/out/$APP_NAME.app"
+  mkdir -p "${out:h}"
+  ditto "$base_app" "$out"
+  rm -rf "$out/Contents/Resources/app.asar" "$out/Contents/Resources/app.asar.unpacked"
+  node "$SCRIPT_DIR/lib/repack.mjs" "$base_app/Contents/Resources/app.asar" "$work/asar" \
+    "$out/Contents/Resources/app.asar" >>"$work/pack.log"
+  ditto "$base_app/Contents/Resources/app.asar.unpacked" "$out/Contents/Resources/app.asar.unpacked"
+  # The official updater cannot update a re-signed app; this tool does instead.
+  rm -f "$out/Contents/Resources/app-update.yml" "$out/Contents/embedded.provisionprofile"
+  local plist="$out/Contents/Info.plist"
+  plutil -replace CFBundleIdentifier -string "$BUNDLE_ID" "$plist"
+  plutil -replace CFBundleDisplayName -string "$APP_NAME" "$plist"
+  plutil -replace T3PatchedVersion -string "$VERSION" "$plist"
+  plutil -replace T3PatchedTool -string "$SCRIPT_DIR/t3-patched" "$plist"
+
+  local entitlements="$work/entitlements.plist"
+  codesign -d --entitlements - --xml "$base_app" 2>/dev/null >"$work/official-entitlements.plist"
+  plutil -convert json -o - "$work/official-entitlements.plist" \
+    | node -e 'const e=JSON.parse(require("fs").readFileSync(0));for(const k of Object.keys(e))if(/^com\.apple\.(developer\.|application-identifier)/.test(k)||k==="keychain-access-groups")delete e[k];process.stdout.write(JSON.stringify(e))' \
+    >"$work/entitlements.json"
+  plutil -convert xml1 -o "$entitlements" "$work/entitlements.json"
+  sign_app "$out" "$entitlements" || die "signing failed"
+
+  rm -rf "$STAGED_APP"
+  mv "$out" "$STAGED_APP"
+  print -r -- "$VERSION" >"$STATE_DIR/staged-version"
+  rm -rf "$work"
+  find "$CACHE_DIR" -mindepth 1 -maxdepth 1 -type d ! -name "$VERSION" -exec rm -rf {} + 2>/dev/null || true
+  log "staged $VERSION"
+}
+
+apply() {
+  local wait_pid=$1 relaunch=$2
+  if [[ -n $wait_pid ]]; then
+    while kill -0 "$wait_pid" 2>/dev/null; do sleep 0.5; done
+  fi
+  if [[ -d $STAGED_APP ]]; then
+    if app_running; then
+      log "$APP_NAME is running; the staged build installs after it quits"
+      return 10
+    fi
+    local version=$(read_state staged-version)
+    rm -rf "$STATE_DIR/previous.app"
+    [[ -d $INSTALL_PATH ]] && mv "$INSTALL_PATH" "$STATE_DIR/previous.app"
+    mv "$STAGED_APP" "$INSTALL_PATH"
+    print -r -- "$version" >"$STATE_DIR/installed-version"
+    rm -f "$STATE_DIR/staged-version"
+    "$LSREGISTER" -f "$INSTALL_PATH" >/dev/null 2>&1 || true
+    "$LSREGISTER" -u "$STATE_DIR/previous.app" >/dev/null 2>&1 || true
+    log "installed $version"
+  fi
+  if [[ $relaunch == 1 && -d $INSTALL_PATH ]]; then open "$INSTALL_PATH"; fi
+  return 0
+}
+
+command=${1:-status}
+(( $# > 0 )) && shift
+case $command in
+  update)
+    tag="" force=0
+    while (( $# > 0 )); do
+      case $1 in
+        --tag) tag=$2; shift 2 ;;
+        --force) force=1; shift ;;
+        *) die "unknown option $1" ;;
+      esac
+    done
+    acquire_lock
+    build "$tag" "$force"
+    if [[ -d $STAGED_APP ]]; then
+      if app_running; then
+        notify "$(read_state staged-version) is ready. Restart T3 Code (Patched) to update."
+        exit 10
+      fi
+      apply "" 0
+    fi
+    ;;
+  apply)
+    wait_pid="" relaunch=0
+    while (( $# > 0 )); do
+      case $1 in
+        --wait-pid) wait_pid=$2; shift 2 ;;
+        --relaunch) relaunch=1; shift ;;
+        *) die "unknown option $1" ;;
+      esac
+    done
+    apply "$wait_pid" "$relaunch"
+    ;;
+  launch)
+    apply "" 1
+    ;;
+  status)
+    print "installed: $(read_state installed-version)"
+    print "staged:    $(read_state staged-version)"
+    print "branch:    $PATCH_BRANCH"
+    print "log:       $LOG_FILE"
+    ;;
+  *)
+    die "unknown command $command"
+    ;;
+esac

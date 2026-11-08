@@ -1,0 +1,8 @@
+{
+  "name": "t3code-patched-tooling",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@electron/asar": "4.3.1"
+  }
+}
