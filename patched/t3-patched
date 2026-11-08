@@ -127,7 +127,7 @@ build() {
   local commit=$(node -p 'require(process.argv[1]).t3codeCommitHash' "$work/asar/package.json")
   local clerk_key=$(grep -oE 'pk_live_[A-Za-z0-9]{8,}' "$official_dist/main.cjs" | sort -u | head -1)
 
-  git -C "$REPO" fetch --quiet origin "refs/tags/$TAG:refs/tags/$TAG" main
+  git -C "$REPO" fetch --quiet origin "refs/tags/${TAG}:refs/tags/${TAG}" main
   local tag_commit=$(git -C "$REPO" rev-parse "$TAG^{commit}")
   [[ $tag_commit == $commit* ]] || die "$TAG is $tag_commit, but the app was built from $commit"
   local -a patches
@@ -163,7 +163,7 @@ build() {
 
   pack || die "unpatched desktop build failed (see $work/pack.log)"
   local drift=$(differing)
-  [[ -z $drift ]] || die "local build does not reproduce $VERSION: ${drift//$'\n'/, }"
+  [[ -z $drift ]] || die "local build does not reproduce ${VERSION}: ${drift//$'\n'/, }"
 
   if ! git -C "$BUILD_TREE" -c user.name=t3-patched -c user.email=t3-patched@localhost \
     cherry-pick --allow-empty "${patches[@]}" >"$work/cherry-pick.log" 2>&1; then
@@ -251,7 +251,9 @@ case $command in
     build "$tag" "$force"
     if [[ -d $STAGED_APP ]]; then
       if app_running; then
-        notify "$(read_state staged-version) is ready. Restart T3 Code (Patched) to update."
+        # The app shows its own restart prompt when it started this update.
+        [[ -n ${T3_PATCHED_FROM_APP:-} ]] \
+          || notify "$(read_state staged-version) is ready. Restart T3 Code (Patched) to update."
         exit 10
       fi
       apply "" 0
