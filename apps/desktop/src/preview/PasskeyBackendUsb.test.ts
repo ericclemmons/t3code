@@ -20,7 +20,11 @@ describe("makeUsbPasskeyBackend", () => {
   // These cases settle before libfido2 loads, so no security key is needed.
   const backend = makeUsbPasskeyBackend({
     libraryPath: "/nonexistent/libfido2.dylib",
-    promptPin: async () => undefined,
+    openPrompt: () => ({
+      requestPin: async () => undefined,
+      waitForTouch: () => {},
+      close: () => {},
+    }),
     chooseAccount: async () => undefined,
   });
 
