@@ -374,6 +374,7 @@ function layerTest(input: {
         }),
         Layer.mock(PreviewPasskeys.PreviewPasskeys)({
           bridgeEnabled: input.previewPasskeyBridgeEnabled ?? false,
+          bridgeSecurityKeysOnly: false,
           installSessionHandlers: () => {},
           attachGuest: () => () => {},
         }),
@@ -486,6 +487,7 @@ const makeSplashScenario = (createOutcomes: readonly (Electron.BrowserWindow | n
           Layer.succeed(DesktopPrimaryPaste.DesktopPrimaryPaste, { enabled: true }),
           Layer.mock(PreviewPasskeys.PreviewPasskeys)({
             bridgeEnabled: false,
+            bridgeSecurityKeysOnly: false,
             installSessionHandlers: () => {},
             attachGuest: () => () => {},
           }),

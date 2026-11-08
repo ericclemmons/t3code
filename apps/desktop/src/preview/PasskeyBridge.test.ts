@@ -2,7 +2,7 @@ import { assert, describe, it } from "@effect/vitest";
 import { afterEach, vi } from "vite-plus/test";
 
 import { PASSKEY_CREATE_CHANNEL, PASSKEY_GET_CHANNEL } from "./GuestProtocol.ts";
-import { installPasskeyBridge } from "./PasskeyBridge.ts";
+import { installPasskeyBridge, PASSKEY_NATIVE_FALLBACK } from "./PasskeyBridge.ts";
 
 const base64Url = (bytes: ReadonlyArray<number>) => Buffer.from(bytes).toString("base64url");
 const bytesOf = (buffer: ArrayBuffer | null) => (buffer ? [...new Uint8Array(buffer)] : null);
@@ -143,6 +143,23 @@ describe("installPasskeyBridge", () => {
       .get({ publicKey: { challenge: new Uint8Array([1]) } })
       .catch((error: unknown) => error);
     assert.instanceOf(fetched, TypeError);
+  });
+
+  it("hands ceremonies a backend declines to the page's native WebAuthn", async () => {
+    const { credentials, nativeCreate, nativeGet } = install(() => ({
+      success: false,
+      error: PASSKEY_NATIVE_FALLBACK,
+    }));
+    assert.strictEqual(
+      await credentials.create({ publicKey: creationOptions }),
+      "native-create" as unknown,
+    );
+    assert.strictEqual(
+      await credentials.get({ publicKey: { challenge: new Uint8Array([1]) } }),
+      "native-get" as unknown,
+    );
+    assert.strictEqual(nativeCreate.mock.calls.length, 1);
+    assert.strictEqual(nativeGet.mock.calls.length, 1);
   });
 
   it("rejects as soon as the page aborts, without waiting on the system sheet", async () => {
