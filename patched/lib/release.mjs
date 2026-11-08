@@ -15,21 +15,26 @@ const release = requested
   ? await getJson(`https://api.github.com/repos/${repo}/releases/tags/${requested}`)
   : (await getJson(`https://api.github.com/repos/${repo}/releases?per_page=20`)).find(
       (candidate) =>
-        candidate.prerelease && !candidate.draft && /-nightly\.\d{8}\.\d+$/.test(candidate.tag_name),
+        candidate.prerelease &&
+        !candidate.draft &&
+        /-nightly\.\d{8}\.\d+$/.test(candidate.tag_name),
     );
 if (!release) throw new Error("no nightly release found");
 
 const manifestAsset = release.assets.find((asset) => asset.name === "nightly-mac.yml");
 if (!manifestAsset) throw new Error(`${release.tag_name} has no nightly-mac.yml`);
 const manifest = await (
-  await fetch(manifestAsset.browser_download_url, { headers: { "User-Agent": headers["User-Agent"] } })
+  await fetch(manifestAsset.browser_download_url, {
+    headers: { "User-Agent": headers["User-Agent"] },
+  })
 ).text();
 
 const version = /^version:\s*'?([^'\n]+)'?/m.exec(manifest)?.[1];
 const entry = [...manifest.matchAll(/- url:\s*(\S+)\s*\n\s*sha512:\s*(\S+)/g)].find(([, url]) =>
   /-arm64\.zip$/.test(url),
 );
-if (!version || !entry) throw new Error(`${release.tag_name}: arm64 zip missing from nightly-mac.yml`);
+if (!version || !entry)
+  throw new Error(`${release.tag_name}: arm64 zip missing from nightly-mac.yml`);
 const zipAsset = release.assets.find((asset) => asset.name === entry[1]);
 if (!zipAsset) throw new Error(`${release.tag_name}: ${entry[1]} not attached`);
 
