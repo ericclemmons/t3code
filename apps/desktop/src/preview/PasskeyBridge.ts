@@ -14,6 +14,9 @@ type CreationOptions = CredentialCreationOptions & {
 };
 type InvokePasskeyCeremony = (channel: PasskeyChannel, publicKey: unknown) => Promise<unknown>;
 
+/** A backend declines the ceremony and the page's native WebAuthn handles it instead. */
+export const PASSKEY_NATIVE_FALLBACK = "T3NativeFallback";
+
 const NOT_ALLOWED_MESSAGE =
   "The operation either timed out or was not allowed. See: https://www.w3.org/TR/webauthn-2/#sctn-privacy-considerations-client.";
 const DOM_EXCEPTION_NAMES = new Set([
@@ -198,7 +201,10 @@ const abortReason = (signal: AbortSignal) =>
   signal.reason ?? new DOMException("The operation was aborted.", "AbortError");
 
 /** Keep conditional requests native so autofill and upgrades cannot open a modal sheet unprompted. */
-export function installPasskeyBridge(invoke: InvokePasskeyCeremony) {
+export function installPasskeyBridge(
+  invoke: InvokePasskeyCeremony,
+  { overridePlatformCapabilities = true }: { readonly overridePlatformCapabilities?: boolean } = {},
+) {
   if (typeof CredentialsContainer === "undefined" || typeof PublicKeyCredential === "undefined") {
     return;
   }
@@ -206,11 +212,13 @@ export function installPasskeyBridge(invoke: InvokePasskeyCeremony) {
     channel: PasskeyChannel,
     publicKey: unknown,
     signal: AbortSignal | undefined,
-  ): Promise<PublicKeyCredential> => {
+    native: () => Promise<Credential | null>,
+  ): Promise<Credential | null> => {
     if (signal?.aborted) throw abortReason(signal);
     const ceremony = invoke(channel, toCloneable(publicKey)).then(
       (value) => {
         const result = value as PasskeyCeremonyResult;
+        if (!result.success && result.error === PASSKEY_NATIVE_FALLBACK) return native();
         if (!result.success) throw ceremonyError(result.error);
         return "attestationObject" in result.data
           ? credentialFromCreateResult(result.data)
@@ -241,7 +249,9 @@ export function installPasskeyBridge(invoke: InvokePasskeyCeremony) {
     "create",
     function create(this: CredentialsContainer, options?: CreationOptions) {
       return options?.publicKey && options.mediation !== "conditional"
-        ? run(PASSKEY_CREATE_CHANNEL, options.publicKey, options.signal)
+        ? run(PASSKEY_CREATE_CHANNEL, options.publicKey, options.signal, () =>
+            Reflect.apply(nativeCreate, this, [options]),
+          )
         : Reflect.apply(nativeCreate, this, [options]);
     },
   );
@@ -250,11 +260,14 @@ export function installPasskeyBridge(invoke: InvokePasskeyCeremony) {
     "get",
     function get(this: CredentialsContainer, options?: CredentialRequestOptions) {
       return options?.publicKey && options.mediation !== "conditional"
-        ? run(PASSKEY_GET_CHANNEL, options.publicKey, options.signal)
+        ? run(PASSKEY_GET_CHANNEL, options.publicKey, options.signal, () =>
+            Reflect.apply(nativeGet, this, [options]),
+          )
         : Reflect.apply(nativeGet, this, [options]);
     },
   );
 
+  if (!overridePlatformCapabilities) return;
   define(PublicKeyCredential, "isUserVerifyingPlatformAuthenticatorAvailable", async () => true);
   define(PublicKeyCredential, "isConditionalMediationAvailable", async () => false);
   const nativeCapabilities = PublicKeyCredential.getClientCapabilities;

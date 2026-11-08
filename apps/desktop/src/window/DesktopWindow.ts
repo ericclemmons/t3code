@@ -39,6 +39,7 @@ import {
 } from "../ipc/channels.ts";
 import {
   PASSKEY_BRIDGE_ARGUMENT,
+  PASSKEY_BRIDGE_SECURITY_KEYS_ONLY_ARGUMENT,
   PRIMARY_PASTE_DISABLED_ARGUMENT,
 } from "../preview/GuestProtocol.ts";
 import * as PreviewManager from "../preview/Manager.ts";
@@ -675,6 +676,9 @@ export const make = Effect.gen(function* () {
         webPreferences.additionalArguments = [
           ...(webPreferences.additionalArguments ?? []),
           PASSKEY_BRIDGE_ARGUMENT,
+          ...(previewPasskeys.bridgeSecurityKeysOnly
+            ? [PASSKEY_BRIDGE_SECURITY_KEYS_ONLY_ARGUMENT]
+            : []),
         ];
       }
       if (!primaryPaste.enabled) {

@@ -5,6 +5,8 @@ import { installPasskeyBridge } from "./PasskeyBridge.ts";
 export interface PageWorldHost {
   /** Absent when this guest has no passkey bridge. */
   readonly invokePasskey?: Parameters<typeof installPasskeyBridge>[0];
+  /** Bridge only security keys and leave platform-authenticator capability checks native. */
+  readonly passkeySecurityKeysOnly?: boolean;
 }
 
 /**
@@ -14,7 +16,11 @@ export interface PageWorldHost {
  * returns is page-controlled data.
  */
 export function installPageWorld(host: PageWorldHost) {
-  if (host.invokePasskey) installPasskeyBridge(host.invokePasskey);
+  if (host.invokePasskey) {
+    installPasskeyBridge(host.invokePasskey, {
+      overridePlatformCapabilities: host.passkeySecurityKeysOnly !== true,
+    });
+  }
   return {
     elementContext: async (element: Element) => {
       const context = await getElementContext(element);
