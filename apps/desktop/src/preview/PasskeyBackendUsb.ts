@@ -1,4 +1,5 @@
-// @effect-diagnostics nodeBuiltinImport:off -- WebAuthn client data hashing happens outside an Effect runtime, beside the native libfido2 boundary.
+// oxlint-disable effecttsgo/node-builtin-import -- WebAuthn client data hashing happens outside an Effect runtime, beside the native libfido2 boundary.
+// oxlint-disable effecttsgo/global-date -- The touch wait polls libfido2 outside an Effect runtime and needs a wall-clock deadline.
 import * as NodeCrypto from "node:crypto";
 
 import { getPublicSuffix } from "tldts";
@@ -25,6 +26,7 @@ const MAX_DEVICES = 16;
 const DEFAULT_TIMEOUT_MS = 2 * 60 * 1000;
 const MAX_TIMEOUT_MS = 10 * 60 * 1000;
 const MAX_PIN_ATTEMPTS = 3;
+const TOUCH_POLL_MS = 100;
 
 export const LIBFIDO2_CANDIDATE_PATHS = [
   "/opt/homebrew/lib/libfido2.1.dylib",
@@ -36,12 +38,15 @@ export interface PinPromptRequest {
   readonly previousAttemptInvalid: boolean;
 }
 
-/** The user-facing side of one sign-in: PIN entry, then a "touch your key" state. */
+/**
+ * The user-facing side of one sign-in, in Chrome's order: insert and touch a key, enter its PIN,
+ * then touch it again. Each `cancel` stops whatever the key is waiting for.
+ */
 export interface SecurityKeyPrompt {
+  readonly waitForKey: (cancel: () => void) => void;
   /** Resolves undefined when the user cancels. */
   readonly requestPin: (request: PinPromptRequest) => Promise<string | undefined>;
-  /** Shown while the key waits for a touch; `cancel` stops the pending request. */
-  readonly waitForTouch: (cancel: () => void) => void;
+  readonly waitForTouchAgain: (cancel: () => void) => void;
   readonly close: () => void;
 }
 
@@ -63,6 +68,13 @@ interface Fido {
   readonly pinRetries: (device: Pointer) => number | undefined;
   readonly setTimeout: (device: Pointer, milliseconds: number) => void;
   readonly cancel: (device: Pointer) => void;
+  /** Starts a request that completes on a touch, without using any credential. */
+  readonly touchBegin: (device: Pointer) => number;
+  /** Waits up to `milliseconds` for the touch requested by touchBegin. */
+  readonly touchStatus: (
+    device: Pointer,
+    milliseconds: number,
+  ) => Promise<{ readonly code: number; readonly touched: boolean }>;
   readonly getAssertion: (
     device: Pointer,
     request: {
@@ -202,6 +214,17 @@ const loadFido = async (libraryPath: string): Promise<Fido> => {
     // Sends CTAPHID_CANCEL; a pending fido_dev_get_assert then fails with KEEPALIVE_CANCEL.
     cancel: (device) => {
       call("fido_dev_cancel", I32, [External], [device]);
+    },
+    touchBegin: (device) => call<number>("fido_dev_get_touch_begin", I32, [External], [device]),
+    touchStatus: async (device, milliseconds) => {
+      const touched = Buffer.alloc(4);
+      const code = await callInThread<number>(
+        "fido_dev_get_touch_status",
+        I32,
+        [External, U8Array, I32],
+        [device, touched, milliseconds],
+      );
+      return { code, touched: touched.readInt32LE() !== 0 };
     },
     getAssertion: async (device, request) => {
       const assert = call<Pointer>("fido_assert_new", External);
@@ -351,26 +374,34 @@ export const makeUsbPasskeyBackend = (options: UsbPasskeyBackendOptions): Passke
     }
   };
 
-  // With several keys attached, find the one holding an allowed credential without a touch.
-  const pickDevice = async (
+  // Like Chrome, a touch picks the key before any PIN is asked for. Resolves the touched key,
+  // or undefined on cancel, timeout or when no key can wait for a touch.
+  const waitForKeyTouch = async (
     api: Fido,
     devices: readonly Pointer[],
-    rpId: string,
-    allowCredentials: readonly Buffer[],
-  ) => {
-    if (devices.length === 1 || allowCredentials.length === 0) return devices[0];
-    const probeHash = NodeCrypto.createHash("sha256").update("t3code-security-key-probe").digest();
-    for (const device of devices) {
-      const probe = await api.getAssertion(device, {
-        rpId,
-        clientDataHash: probeHash,
-        allowCredentials,
-        userPresence: false,
-        pin: undefined,
-      });
-      if (probe.code === FIDO_OK) return device;
+    timeoutMs: number,
+    isCancelled: () => boolean,
+  ): Promise<Pointer | undefined> => {
+    let waiting = devices.filter((device) => api.touchBegin(device) === FIDO_OK);
+    let touched: Pointer | undefined;
+    const deadline = Date.now() + timeoutMs;
+    try {
+      while (touched === undefined && waiting.length > 0 && !isCancelled()) {
+        if (Date.now() > deadline) return undefined;
+        for (const device of waiting) {
+          const status = await api.touchStatus(device, TOUCH_POLL_MS);
+          if (status.code !== FIDO_OK) {
+            waiting = waiting.filter((candidate) => candidate !== device);
+          } else if (status.touched) {
+            touched = device;
+            break;
+          }
+        }
+      }
+      return touched;
+    } finally {
+      for (const device of waiting) if (device !== touched) api.cancel(device);
     }
-    return devices[0];
   };
 
   return {
@@ -405,13 +436,28 @@ export const makeUsbPasskeyBackend = (options: UsbPasskeyBackendOptions): Passke
 
       const outcome = await withDevices(async (devices, api): Promise<PasskeyCeremonyResult> => {
         for (const device of devices) api.setTimeout(device, timeout);
-        const device = await pickDevice(api, devices, rpId, allowCredentials);
         const wantsVerification = publicKey.userVerification !== "discouraged";
-        const usePin = wantsVerification && api.isFido2(device) && api.hasPin(device);
-        if (publicKey.userVerification === "required" && !usePin) return notAllowed;
+        const needsPin = (device: Pointer) =>
+          wantsVerification && api.isFido2(device) && api.hasPin(device);
 
         const prompt = options.openPrompt(context, rpId);
         try {
+          const [onlyDevice] = devices;
+          let device: Pointer | undefined = onlyDevice;
+          // A single key without a PIN signs on its first touch, as in Chrome.
+          const selectFirst =
+            devices.length > 1 || (onlyDevice !== undefined && needsPin(onlyDevice));
+          if (selectFirst) {
+            let cancelled = false;
+            prompt.waitForKey(() => {
+              cancelled = true;
+            });
+            device = await waitForKeyTouch(api, devices, timeout, () => cancelled);
+          }
+          if (device === undefined) return notAllowed;
+          const usePin = needsPin(device);
+          if (publicKey.userVerification === "required" && !usePin) return notAllowed;
+
           let previousAttemptInvalid = false;
           for (let attempt = 0; attempt < MAX_PIN_ATTEMPTS; attempt++) {
             let pin: string | undefined;
@@ -422,7 +468,9 @@ export const makeUsbPasskeyBackend = (options: UsbPasskeyBackendOptions): Passke
               });
               if (pin === undefined) return notAllowed;
             }
-            prompt.waitForTouch(() => api.cancel(device));
+            const pending = device;
+            if (selectFirst) prompt.waitForTouchAgain(() => api.cancel(pending));
+            else prompt.waitForKey(() => api.cancel(pending));
             const result = await api.getAssertion(device, {
               rpId,
               clientDataHash,
