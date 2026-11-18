@@ -21,8 +21,9 @@ describe("makeUsbPasskeyBackend", () => {
   const backend = makeUsbPasskeyBackend({
     libraryPath: "/nonexistent/libfido2.dylib",
     openPrompt: () => ({
+      waitForKey: () => {},
       requestPin: async () => undefined,
-      waitForTouch: () => {},
+      waitForTouchAgain: () => {},
       close: () => {},
     }),
     chooseAccount: async () => undefined,
