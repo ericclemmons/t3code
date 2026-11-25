@@ -14,6 +14,7 @@ import { PASSKEY_CREATE_CHANNEL, PASSKEY_GET_CHANNEL } from "./GuestProtocol.ts"
 import type { PasskeyBackend, PasskeyCeremonyContext } from "./PasskeyBackend.ts";
 import { macPasskeyBackend } from "./PasskeyBackendMac.ts";
 import type { PasskeyCeremonyResult } from "./PasskeyBridge.ts";
+import { askForSecurityKeyPin } from "./SecurityKeyPinSheet.ts";
 
 const PasskeyPackageMetadata = Schema.Struct({
   t3codeWebAuthn: Schema.optional(
@@ -81,6 +82,26 @@ const chooseAccount = async (details: Electron.SelectWebauthnAccountDetails) => 
     ? await dialog.showMessageBox(parent, options)
     : await dialog.showMessageBox(options);
   return details.accounts[response]?.credentialId;
+};
+
+// Added by electron/electron#55426; drop this once Electron's types include the event.
+interface CollectWebAuthnPinDetails {
+  readonly relyingPartyId: string;
+  readonly reason: "challenge" | "set" | "change";
+  readonly error: string | null;
+  readonly minPinLength: number;
+  readonly attemptsRemaining: number | null;
+  readonly frame: WebFrameMain | null;
+}
+type CollectWebAuthnPinSession = {
+  on(
+    event: "collect-webauthn-pin",
+    listener: (
+      event: Electron.Event,
+      details: CollectWebAuthnPinDetails,
+      callback: (pin?: string) => void,
+    ) => void,
+  ): void;
 };
 
 const NATIVE_DEFAULT_TIMEOUT_MS = 10 * 60 * 1000;
@@ -153,6 +174,18 @@ const make = Effect.gen(function* () {
           () => callback(),
         );
       });
+      // Electron has no PIN prompt of its own, so without this PIN-protected security keys fail.
+      (session as unknown as CollectWebAuthnPinSession).on(
+        "collect-webauthn-pin",
+        (_event, details, callback) => {
+          // Setting or changing a PIN needs a confirmation step this prompt doesn't have.
+          if (details.reason !== "challenge") return callback();
+          void askForSecurityKeyPin(ownerWindow(details.frame), details).then(
+            (pin) => callback(pin),
+            () => callback(),
+          );
+        },
+      );
     },
     attachGuest: (guest) => {
       if (backend === undefined) return () => {};

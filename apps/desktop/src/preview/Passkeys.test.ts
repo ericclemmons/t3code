@@ -309,8 +309,9 @@ describe("PreviewPasskeys", () => {
       const passkeys = yield* PreviewPasskeys.PreviewPasskeys;
       const listeners: Array<(...args: ReadonlyArray<unknown>) => void> = [];
       const session = {
-        on: (_event: string, listener: (...args: ReadonlyArray<unknown>) => void) =>
-          listeners.push(listener),
+        on: (event: string, listener: (...args: ReadonlyArray<unknown>) => void) => {
+          if (event === "select-webauthn-account") listeners.push(listener);
+        },
       } as unknown as Electron.Session;
       passkeys.installSessionHandlers(session);
       passkeys.installSessionHandlers(session);
