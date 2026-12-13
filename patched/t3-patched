@@ -188,6 +188,33 @@ build() {
     cp "$BUILD_TREE/apps/desktop/dist-electron/$file" "$official_dist/$file"
   done
 
+  # Desktop serves its UI from the embedded server. Rebuild both halves of the GitLab media route.
+  if ! git -C "$BUILD_TREE" diff --quiet "$TAG" HEAD -- apps/server apps/web packages; then
+    log "building patched server and web client"
+    (
+      cd "$BUILD_TREE"
+      export APP_VERSION="$VERSION" VITE_RELEASE_CHANNEL=nightly
+      export T3CODE_CLERK_PUBLISHABLE_KEY="$clerk_key" T3CODE_CLERK_JWT_TEMPLATE="$clerk_jwt_template"
+      export T3CODE_RELAY_URL="$relay_url"
+      export T3CODE_CLERK_CLI_OAUTH_CLIENT_ID=$(sed -n 's/^T3CODE_CLERK_CLI_OAUTH_CLIENT_ID=//p' .env.example)
+      vp run --filter t3 build
+    ) >>"$work/pack.log" 2>&1 || die "server/client build failed (see $work/pack.log)"
+    local dist="$BUILD_TREE/apps/server/dist" target="$work/asar/apps/server/dist"
+    [[ -s "$dist/bin.mjs" && -s "$dist/client/index.html" ]] || die "missing bundled server or web client"
+    grep -lF 'GitLab.fetchMedia' "$dist"/*.mjs >>"$work/pack.log" || die "missing GitLab media handler"
+    # Keep the release's native helpers, branded icons and unpacked fonts. Replace hashed JS
+    # chunks together with their entry points so the app never mixes two module graphs.
+    rm -f "$target"/*.mjs
+    cp "$dist"/*.mjs "$target/"
+    find "$target/client/assets" -type f \( -name '*.js' -o -name '*.css' \) -delete
+    rsync -a --exclude='*.map' "$dist/client/assets/" "$target/client/assets/"
+    cp "$dist/client/index.html" "$target/client/"
+    if [[ -f "$dist/client/.vite/manifest.json" ]]; then
+      mkdir -p "$target/client/.vite"
+      cp "$dist/client/.vite/manifest.json" "$target/client/.vite/"
+    fi
+  fi
+
   local out="$work/out/$APP_NAME.app"
   mkdir -p "${out:h}"
   ditto "$base_app" "$out"
